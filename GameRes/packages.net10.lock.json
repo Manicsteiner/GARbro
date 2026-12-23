@@ -43,15 +43,6 @@
         "resolved": "11.0.1",
         "contentHash": "9lJo499tLDQQdRCUPP6sB9W8keb+vpdGWeK7Wd+xPBxS8c7Oz1LsQe4O6m/ZgnmFnwwbGeEPSXUMRt6nK7Ylbw=="
       },
-      "System.Formats.Nrbf": {
-        "type": "Direct",
-        "requested": "[11.0.1, )",
-        "resolved": "11.0.1",
-        "contentHash": "JBoVXDAD66J6447EFvhM3w6pGm8UwygHW03AGxg4I9yi9m3DuajxRu4HmGJoa0SYyq+DTr8v3KaMeiacrap0yg==",
-        "dependencies": {
-          "System.Reflection.Metadata": "11.0.1"
-        }
-      },
       "NAudio.Asio": {
         "type": "Transitive",
         "resolved": "2.4.0",
@@ -101,19 +92,6 @@
         "type": "Transitive",
         "resolved": "1.4.2",
         "contentHash": "EA0K1OxHMO04Av1UTkuSEOkS2ZEAThACSZKz6HTY5tzCAUOBMAB+mBFLdEhz8VU6FRZ5CSqarsLl04HWBgTmjA=="
-      },
-      "System.Collections.Immutable": {
-        "type": "Transitive",
-        "resolved": "11.0.1",
-        "contentHash": "Y57QYFHx4vSNqcGf46GUqk224aKijLzXSHtI53mCuGe9QZfvuEfnP7jPJwmlhO0XUn3Kw+nevHhl3Yicg1/ldg=="
-      },
-      "System.Reflection.Metadata": {
-        "type": "Transitive",
-        "resolved": "11.0.1",
-        "contentHash": "2mRv/VkxV7GHo715D+DSTfNobhvoj0P1UVTNZGR+fOtordWdvbG8GO3g2q61JxgFC3WmMm7iLYtbJWi9R7tFqg==",
-        "dependencies": {
-          "System.Collections.Immutable": "11.0.1"
-        }
       }
     },
     "net10.0-windows7.0/win-x64": {}

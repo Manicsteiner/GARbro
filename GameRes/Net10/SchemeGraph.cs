@@ -10,20 +10,27 @@ using MessagePack;
 
 namespace GameRes
 {
-    // No CLR names on the wire. Slots are interpreted according to the field's
-    // declared type: integer, string index or node index. Null has its own encoding.
+    // Slots are integers, string indexes or node indexes. Non-negative node
+    // kinds index this file's layouts, never a global registry of model IDs.
     [MessagePackObject]
     internal partial class SchemeGraph
     {
         [Key(0)] public Dictionary<string, int> Roots { get; set; }
         [Key(1)] public string[] Strings { get; set; }
         [Key(2)] public SchemeNode[] Nodes { get; set; }
+        [Key(3)] public SchemeLayout[] Layouts { get; set; }
+    }
+
+    [MessagePackObject]
+    internal partial class SchemeLayout
+    {
+        [Key(0)] public string Name { get; set; }
+        [Key(1)] public string[] Fields { get; set; }
     }
 
     [MessagePackObject]
     internal partial class SchemeNode
     {
-        // Positive IDs are reserved for the plugin's explicit model contracts.
         internal const int Bytes = -1, Array = -2, Map = -3, MapIgnoreCase = -4,
                            Set = -5, SetIgnoreCase = -6, List = -7, Words = -8;
         [Key(0)] public int Kind { get; set; }
@@ -33,79 +40,187 @@ namespace GameRes
 
     internal sealed class SchemeContracts
     {
-        internal sealed record Model (int Id, Type Type, FieldInfo[] Fields, MethodInfo Initialize);
-        public readonly Dictionary<int, Model> ById = new();
+        internal sealed class Model (Type type, FieldInfo[] fields, MethodInfo initialize)
+        {
+            public readonly Type Type = type;
+            public readonly FieldInfo[] Fields = fields;
+            public readonly MethodInfo Initialize = initialize;
+        }
+
+        // No assembly versions in these keys. The declaring type disambiguates
+        // shadowed fields; the field type prevents reinterpreting a changed slot.
+        internal static string FieldKey (FieldInfo f) => $"{f.DeclaringType.FullName}:{f.Name}:{f.FieldType}";
+
+        public readonly Dictionary<string, Model> ByName = new(StringComparer.Ordinal);
         public readonly Dictionary<Type, Model> ByType = new();
-        public readonly Dictionary<string, Model> ByTag = new(StringComparer.Ordinal);
+        readonly Dictionary<string, Type> roots = new(StringComparer.Ordinal);
         internal static readonly Lazy<SchemeContracts> Shared = new (() => new SchemeContracts());
 
         private SchemeContracts ()
         {
-            // The manifest comes from the local plugin, never from a database.
-            var assembly = FormatCatalog.Instance.Formats.Select (x => x.GetType().Assembly)
+            var formats = FormatCatalog.Instance.Formats;
+            var assembly = formats.Select (f => f.GetType().Assembly)
                 .FirstOrDefault (a => a.GetName().Name == "ArcFormats")
                 ?? throw new NotSupportedException ("ArcFormats is not loaded.");
-            using var file = assembly.GetManifestResourceStream ("GameRes.Formats.Schemes.tsv")
-                ?? throw new InvalidDataException ("Missing ArcFormats scheme contracts.");
-            using var reader = new StreamReader (file);
-            while (reader.ReadLine() is string line)
+            foreach (var format in formats.Where (f => f.GetType().Assembly == assembly))
             {
-                if (line.StartsWith ('#'))
-                    continue;
-                var row = line.Split ('\t');
-                var type = assembly.GetType (row[1], throwOnError: true);
-                var fields = new Dictionary<string, FieldInfo>();
-                MethodInfo init = null;
-                for (var t = type; t != typeof(object); t = t.BaseType)
-                {
-                    const BindingFlags flags = BindingFlags.Instance | BindingFlags.DeclaredOnly
-                                             | BindingFlags.Public | BindingFlags.NonPublic;
-                    foreach (var field in t.GetFields (flags))
-                        if (!field.IsDefined (typeof(NonSerializedAttribute), false))
-                            fields.Add (field.Name, field);
-                    // Only these two existing models have a cache to reinitialize.
-                    if (t.FullName is "GameRes.Formats.KiriKiri.CxEncryption"
-                                    or "GameRes.Formats.KiriKiri.PureMoreCrypt")
-                        init = t.GetMethods (flags).Single (m => m.IsDefined (typeof(OnDeserializedAttribute), false));
-                }
-                var ordered = row[2].Split (',', StringSplitOptions.RemoveEmptyEntries);
-                if (ordered.Length != fields.Count)
-                    throw new InvalidDataException ("Scheme fields changed: " + type.FullName);
-                var model = new Model (int.Parse (row[0]), type, ordered.Select (x => fields[x]).ToArray(), init);
-                ById.Add (model.Id, model);
-                ByType.Add (type, model);
-                if (row[3] != "-")
-                    foreach (string tag in row[3].Split (','))
-                        ByTag.Add (tag, model);
+                // DPK's getter needs an already populated array. DAT/AI5WIN
+                // is a historical alias with no Scheme override of its own.
+                var type = format.Tag switch {
+                    "DPK" => assembly.GetType ("GameRes.Formats.Dac.ArchiveScheme", true),
+                    "DAT/AI5WIN" => assembly.GetType ("GameRes.Formats.Elf.Ai5Scheme", true),
+                    // Only explicit overrides participate. Their value may be
+                    // null until the first database load.
+                    _ when format.GetType().GetProperty (nameof(IResource.Scheme)).DeclaringType == typeof(IResource) => null,
+                    _ => format.Scheme?.GetType() ?? typeof(ResourceScheme)
+                };
+                if (type != null)
+                    roots.Add (format.Tag, type);
             }
+            // Hibiki is stored separately and is not exposed by a format getter.
+            roots.Add (SchemeCodec.HibikiTag, assembly.GetType ("GameRes.Formats.YaneSDK.HibikiScheme", true));
+
+            foreach (var (type, fields) in Discover (assembly))
+            {
+                var model = new Model (type, fields, Initializer (type));
+                ByName.Add (type.FullName, model);
+                ByType.Add (type, model);
+            }
+        }
+
+        internal bool AllowsRoot (string tag, Type type)
+        {
+            if (type == null || !roots.TryGetValue (tag, out var expected) || !ByType.ContainsKey (type))
+                return false;
+            if (expected != typeof(ResourceScheme))
+                return type == expected;
+            return type.IsSubclassOf (typeof(ResourceScheme)) && type != roots[SchemeCodec.HibikiTag];
+        }
+
+        // Follow local declarations only. A database must never select a CLR
+        // type by name, or gain access to arbitrary serializable plugin types.
+        static IEnumerable<(Type Type, FieldInfo[] Fields)> Discover (Assembly assembly)
+        {
+            var candidates = assembly.GetTypes().Where (t => !t.IsAbstract && !t.ContainsGenericParameters
+                && (t.IsEnum || t.IsDefined (typeof(SerializableAttribute), false))).ToHashSet();
+            // Discover roots from declarations, not a snapshot of live values.
+            var pending = new Stack<Type> (candidates.Where (t => t.IsSubclassOf (typeof(ResourceScheme))));
+            var seen = new HashSet<Type>();
+            while (pending.Count != 0)
+            {
+                var type = pending.Pop();
+                if (!seen.Add (type))
+                    continue;
+                if (type.IsArray)
+                {
+                    pending.Push (type.GetElementType());
+                    continue;
+                }
+                foreach (var arg in type.GetGenericArguments())
+                    pending.Push (arg);
+                if (type.Assembly != assembly)
+                    continue;
+
+                if (!type.IsSealed)
+                    foreach (var candidate in candidates)
+                        if (candidate != type && type.IsAssignableFrom (candidate))
+                            pending.Push (candidate);
+                if (!candidates.Contains (type))
+                    continue;
+                var fields = Fields (type).ToArray();
+                yield return (type, fields);
+                foreach (var field in fields)
+                    pending.Push (field.FieldType);
+            }
+        }
+
+        const BindingFlags Declared = BindingFlags.Instance | BindingFlags.DeclaredOnly
+                                    | BindingFlags.Public | BindingFlags.NonPublic;
+
+        // Slots are bound by field identity, independent of reflection order.
+        static IEnumerable<FieldInfo> Fields (Type type)
+        {
+            for (var t = type; t != typeof(object); t = t.BaseType)
+                foreach (var field in t.GetFields (Declared))
+                    if (!field.IsDefined (typeof(NonSerializedAttribute), false))
+                        yield return field;
+        }
+
+        static MethodInfo Initializer (Type type)
+        {
+            // Only these two existing models have a cache to reinitialize.
+            for (var t = type; t != typeof(object); t = t.BaseType)
+                if (t.FullName is "GameRes.Formats.KiriKiri.CxEncryption"
+                                or "GameRes.Formats.KiriKiri.PureMoreCrypt")
+                    return t.GetMethods (Declared).Single (m => m.IsDefined (typeof(OnDeserializedAttribute), false));
+            return null;
+        }
+
+        // Treat on-disk names only as keys in the local, reachable model set.
+        // Bind once per model instead of looking up fields on every object.
+        internal Model[] Bind (SchemeLayout[] layouts)
+        {
+            if (layouts == null || layouts.Length > ByName.Count)
+                throw new InvalidDataException ("Invalid scheme layouts.");
+            var result = new Model[layouts.Length];
+            var seen = new HashSet<string> (StringComparer.Ordinal);
+            for (int i = 0; i < layouts.Length; ++i)
+            {
+                var layout = layouts[i];
+                if (layout?.Name == null || !seen.Add (layout.Name) || !ByName.TryGetValue (layout.Name, out var model)
+                    || layout.Fields == null || layout.Fields.Length > model.Fields.Length)
+                    throw new InvalidDataException ("Invalid scheme layout: " + layout?.Name);
+                var available = model.Fields.ToDictionary (FieldKey, StringComparer.Ordinal);
+                var ordered = new FieldInfo[layout.Fields.Length];
+                for (int j = 0; j < ordered.Length; ++j)
+                {
+                    var key = layout.Fields[j];
+                    if (key == null || !available.TryGetValue (key, out ordered[j]))
+                        throw new InvalidDataException ("Unknown or duplicate scheme field: " + key);
+                    available.Remove (key);
+                }
+                // Newly added local fields retain their default values.
+                result[i] = new Model (model.Type, ordered, model.Initialize);
+            }
+            return result;
         }
     }
 
-    internal class SchemeWriter
+    internal sealed class SchemeWriter
     {
-        protected readonly SchemeContracts Contracts = SchemeContracts.Shared.Value;
+        readonly SchemeContracts contracts = SchemeContracts.Shared.Value;
+        readonly Dictionary<Type, int> kinds = new();
+        readonly List<SchemeLayout> layouts = new();
         readonly List<SchemeNode> nodes = new();
-        readonly Dictionary<object, int> ids = new(ReferenceEqualityComparer.Instance);
+        readonly Dictionary<object, int> ids = new(new IdentityComparer());
+
+        sealed class IdentityComparer : IEqualityComparer<object>
+        {
+            public new bool Equals (object x, object y) => ReferenceEquals (x, y);
+            public int GetHashCode (object obj) => RuntimeHelpers.GetHashCode (obj);
+        }
+
         readonly Dictionary<string, int> strings = new(StringComparer.Ordinal);
 
         public SchemeGraph Encode (IDictionary<string, ResourceScheme> source, bool hibiki)
         {
             var roots = new Dictionary<string, int>();
-            foreach (var (tag, value) in source)
+            foreach (var pair in source)
             {
+                var tag = pair.Key;
+                var value = pair.Value;
                 if (hibiki != (tag == SchemeCodec.HibikiTag)
-                    || !Contracts.ByTag.TryGetValue (tag, out var model) || value?.GetType() != model.Type)
+                    || !contracts.AllowsRoot (tag, value?.GetType()))
                     throw new NotSupportedException ("Unregistered scheme for " + tag);
                 roots.Add (tag, Reference (value));
             }
-            return Finish (roots);
+            return new SchemeGraph {
+                Roots = roots, Nodes = nodes.ToArray(), Layouts = layouts.ToArray(),
+                Strings = strings.OrderBy (p => p.Value).Select (p => p.Key).ToArray()
+            };
         }
 
-        protected SchemeGraph Finish (Dictionary<string, int> roots) => new SchemeGraph {
-            Roots = roots, Nodes = nodes.ToArray(), Strings = strings.OrderBy (p => p.Value).Select (p => p.Key).ToArray()
-        };
-
-        protected int Reference (object value)
+        int Reference (object value)
         {
             if (ids.TryGetValue (value, out int id))
                 return id;
@@ -115,7 +230,7 @@ namespace GameRes
             return id;
         }
 
-        protected long? Slot (object value)
+        long? Slot (object value)
         {
             if (value == null)
                 return null;
@@ -125,6 +240,11 @@ namespace GameRes
                     strings.Add (s, id = strings.Count);
                 return id;
             }
+            // Store IEEE 754 bits in integer slots without numerical conversion.
+            if (value is float f)
+                return Unsafe.As<float, int> (ref f);
+            if (value is double d)
+                return BitConverter.DoubleToInt64Bits (d);
             if (value is ulong u)
                 return unchecked ((long)u);
             if (value.GetType().IsPrimitive || value.GetType().IsEnum)
@@ -132,7 +252,7 @@ namespace GameRes
             return Reference (value);
         }
 
-        protected virtual SchemeNode MakeNode (object value)
+        SchemeNode MakeNode (object value)
         {
             if (value is byte[] bytes)
                 return new SchemeNode { Kind = SchemeNode.Bytes, BytesValue = bytes };
@@ -176,15 +296,24 @@ namespace GameRes
                     Kind = value is Array ? SchemeNode.Array : SchemeNode.List,
                     Slots = list.Cast<object>().Select (Slot).ToArray()
                 };
-            if (!Contracts.ByType.TryGetValue (value.GetType(), out var model))
+            if (!contracts.ByType.TryGetValue (value.GetType(), out var model))
                 throw new NotSupportedException ("Unregistered scheme model " + value.GetType().FullName);
-            return new SchemeNode { Kind = model.Id, Slots = model.Fields.Select (f => Slot (f.GetValue (value))).ToArray() };
+            if (!kinds.TryGetValue (model.Type, out int kind))
+            {
+                kind = layouts.Count;
+                kinds.Add (model.Type, kind);
+                layouts.Add (new SchemeLayout {
+                    Name = model.Type.FullName, Fields = model.Fields.Select (SchemeContracts.FieldKey).ToArray()
+                });
+            }
+            return new SchemeNode { Kind = kind, Slots = model.Fields.Select (f => Slot (f.GetValue (value))).ToArray() };
         }
     }
 
     internal sealed class SchemeReader
     {
         readonly SchemeContracts contracts = SchemeContracts.Shared.Value;
+        readonly SchemeContracts.Model[] models;
         readonly SchemeGraph graph;
         readonly object[] cache;
         readonly HashSet<int> reading = new();
@@ -194,20 +323,24 @@ namespace GameRes
             if (graph.Nodes == null || graph.Nodes.Length > 250000 || graph.Strings == null || graph.Roots == null)
                 throw new InvalidDataException ("Invalid scheme graph.");
             this.graph = graph;
+            models = contracts.Bind (graph.Layouts);
             cache = new object[graph.Nodes.Length];
         }
 
         internal Dictionary<string, ResourceScheme> Decode (bool hibiki)
         {
             var result = new Dictionary<string, ResourceScheme>();
-            foreach (var (tag, id) in graph.Roots)
+            foreach (var pair in graph.Roots)
             {
-                if (hibiki != (tag == SchemeCodec.HibikiTag) || !contracts.ByTag.TryGetValue (tag, out var model))
-                    throw new InvalidDataException ("Unknown scheme tag: " + tag);
-                var root = (ResourceScheme)Value (model.Type, id);
-                if (root.GetType() != model.Type)
+                var tag = pair.Key;
+                int id = pair.Value;
+                if (hibiki != (tag == SchemeCodec.HibikiTag) || (uint)id >= (uint)graph.Nodes.Length
+                    || graph.Nodes[id] == null || (uint)graph.Nodes[id].Kind >= (uint)models.Length)
+                    throw new InvalidDataException ("Invalid scheme root: " + tag);
+                var type = models[graph.Nodes[id].Kind].Type;
+                if (!contracts.AllowsRoot (tag, type))
                     throw new InvalidDataException ("Mismatched scheme: " + tag);
-                result.Add (tag, root);
+                result.Add (tag, (ResourceScheme)Value (type, id));
             }
             return result;
         }
@@ -231,6 +364,13 @@ namespace GameRes
             }
             if (expected.IsEnum)
                 return Enum.ToObject (expected, Convert.ChangeType (number, Enum.GetUnderlyingType (expected)));
+            if (expected == typeof(float))
+            {
+                int bits = checked ((int)number);
+                return Unsafe.As<int, float> (ref bits);
+            }
+            if (expected == typeof(double))
+                return BitConverter.Int64BitsToDouble (number);
             if (expected == typeof(ulong))
                 return unchecked ((ulong)number);
             if (expected.IsPrimitive)
@@ -308,13 +448,19 @@ namespace GameRes
                     array.SetValue (Value (element, slots[i]), i);
                 return array;
             }
-            if (!contracts.ById.TryGetValue (node.Kind, out var model)
-                || !type.IsAssignableFrom (model.Type) || model.Fields.Length != slots.Length)
+            if ((uint)node.Kind >= (uint)models.Length)
+                throw new InvalidDataException ("Unknown scheme model.");
+            var model = models[node.Kind];
+            if (!type.IsAssignableFrom (model.Type) || model.Fields.Length != slots.Length)
                 throw new InvalidDataException ("Invalid model for " + type.FullName);
 
             // Only fixed, local data contracts can reach this point. In particular
             // we never resolve names or invoke constructors supplied by a file.
+#if NET10_0_OR_GREATER
             var obj = RuntimeHelpers.GetUninitializedObject (model.Type);
+#else
+            var obj = FormatterServices.GetUninitializedObject (model.Type);
+#endif
             for (int i = 0; i < slots.Length; ++i)
                 model.Fields[i].SetValue (obj, Value (model.Fields[i].FieldType, slots[i]));
             model.Initialize?.Invoke (obj, new object[] { default(StreamingContext) });

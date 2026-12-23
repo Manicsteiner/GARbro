@@ -73,6 +73,15 @@
         "resolved": "11.0.1",
         "contentHash": "9lJo499tLDQQdRCUPP6sB9W8keb+vpdGWeK7Wd+xPBxS8c7Oz1LsQe4O6m/ZgnmFnwwbGeEPSXUMRt6nK7Ylbw=="
       },
+      "System.Formats.Nrbf": {
+        "type": "Direct",
+        "requested": "[11.0.1, )",
+        "resolved": "11.0.1",
+        "contentHash": "JBoVXDAD66J6447EFvhM3w6pGm8UwygHW03AGxg4I9yi9m3DuajxRu4HmGJoa0SYyq+DTr8v3KaMeiacrap0yg==",
+        "dependencies": {
+          "System.Reflection.Metadata": "11.0.1"
+        }
+      },
       "ZstdSharp.Port": {
         "type": "Direct",
         "requested": "[0.9.1, )",
@@ -142,14 +151,6 @@
         "resolved": "11.0.1",
         "contentHash": "Y57QYFHx4vSNqcGf46GUqk224aKijLzXSHtI53mCuGe9QZfvuEfnP7jPJwmlhO0XUn3Kw+nevHhl3Yicg1/ldg=="
       },
-      "System.Formats.Nrbf": {
-        "type": "Transitive",
-        "resolved": "11.0.1",
-        "contentHash": "JBoVXDAD66J6447EFvhM3w6pGm8UwygHW03AGxg4I9yi9m3DuajxRu4HmGJoa0SYyq+DTr8v3KaMeiacrap0yg==",
-        "dependencies": {
-          "System.Reflection.Metadata": "11.0.1"
-        }
-      },
       "System.Reflection.Metadata": {
         "type": "Transitive",
         "resolved": "11.0.1",
@@ -165,8 +166,7 @@
           "MessagePack": "[4.1.1, )",
           "NAudio": "[2.4.0, )",
           "Newtonsoft.Json": "[13.0.4, )",
-          "System.ComponentModel.Composition": "[11.0.1, )",
-          "System.Formats.Nrbf": "[11.0.1, )"
+          "System.ComponentModel.Composition": "[11.0.1, )"
         }
       },
       "Net20": {

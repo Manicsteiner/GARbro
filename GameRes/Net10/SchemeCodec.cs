@@ -21,8 +21,16 @@ namespace GameRes
     public static class SchemeCodec
     {
         const int MaxBytes = 16 * 1024 * 1024;
-        const int Revision = 2;
+        const int Revision = 3;
+        const string HibikiSignature = "HibikiMP";
         internal const string HibikiTag = "$Hibiki";
+
+        public static void WriteHibiki (Stream output, ResourceScheme scheme)
+        {
+            Write (output, HibikiSignature, new SchemeDataBase {
+                Version = 1, SchemeMap = new Dictionary<string, ResourceScheme> { [HibikiTag] = scheme }
+            });
+        }
 
         internal static void Write (Stream output, string signature, SchemeDataBase db)
         {
@@ -36,18 +44,10 @@ namespace GameRes
                 throw new NotSupportedException ("Unsupported game name comparison.");
 
             var data = new CoreScheme {
-                Version = db.Version, IgnoreCase = ignoreCase,
+                Revision = Revision, Version = db.Version, IgnoreCase = ignoreCase,
                 Games = db.GameMap?.ToArray(),
-                Graph = db.SchemeMap?.Count > 0 ? new SchemeWriter().Encode (db.SchemeMap, signature == "HibikiMP") : null
+                Graph = db.SchemeMap?.Count > 0 ? new SchemeWriter().Encode (db.SchemeMap, signature == HibikiSignature) : null
             };
-            Write (output, signature, data);
-        }
-
-        // A legacy import already has a graph. Materialize the plugin objects
-        // only once, when the normal MessagePack reader consumes it.
-        internal static void Write (Stream output, string signature, CoreScheme data)
-        {
-            data.Revision = Revision;
             byte[] raw = MessagePackSerializer.Serialize (data);
             if (raw.Length > MaxBytes)
                 throw new InvalidDataException ("Game database is too large.");
@@ -59,8 +59,7 @@ namespace GameRes
             using var writer = new BinaryWriter (output, Encoding.UTF8, true);
             writer.Write (signature.ToCharArray());
             writer.Write (data.Version);
-            // Negative size distinguishes a bounded LZ4 block from P2's raw MessagePack.
-            writer.Write (-size);
+            writer.Write (size);
             writer.Write (raw.Length);
             writer.Write (bytes, 0, size);
         }
@@ -68,23 +67,16 @@ namespace GameRes
         // Decode a complete candidate without applying it to any registered format.
         public static SchemeDataBase ReadDatabase (Stream input)
         {
-            using var upgraded = LegacySchemeReader.TryUpgrade (input, hibiki: false);
-            input = upgraded ?? input;
             int version = FormatCatalog.Instance.GetSerializedSchemeVersion (input);
             if (version <= 0)
                 throw new InvalidDataException ("Expected a positive database version.");
-            var db = Read (input, version);
-            if (input.ReadByte() != -1)
-                throw new InvalidDataException ("Trailing game database data.");
-            return db;
+            return Read (input, version);
         }
 
         public static T ReadHibiki<T> (Stream input) where T : ResourceScheme
         {
-            using var upgraded = LegacySchemeReader.TryUpgrade (input, hibiki: true);
-            input = upgraded ?? input;
             using var reader = new BinaryReader (input, Encoding.UTF8, true);
-            if (new string (reader.ReadChars (8)) != "HibikiMP" || reader.ReadInt32() != 1)
+            if (new string (reader.ReadChars (8)) != HibikiSignature || reader.ReadInt32() != 1)
                 throw new InvalidDataException ("Invalid Hibiki database.");
             var db = Read (input, 1, true);
             if (db.SchemeMap.Count != 1 || !db.SchemeMap.TryGetValue (HibikiTag, out var root) || root is not T result)
@@ -97,26 +89,20 @@ namespace GameRes
         {
             using var reader = new BinaryReader (input, Encoding.UTF8, true);
             int length = reader.ReadInt32();
-            bool compressed = length < 0;
-            if (length == 0 || length > MaxBytes || length < -LZ4Codec.MaximumOutputSize (MaxBytes))
+            int rawSize = reader.ReadInt32();
+            if (length <= 0 || length > LZ4Codec.MaximumOutputSize (MaxBytes) || rawSize <= 0 || rawSize > MaxBytes)
                 throw new InvalidDataException ("Invalid game database length.");
-            int rawSize = compressed ? reader.ReadInt32() : length;
-            if (rawSize <= 0 || rawSize > MaxBytes)
-                throw new InvalidDataException ("Invalid decompressed length.");
+            var block = reader.ReadBytes (length);
+            if (block.Length != length)
+                throw new EndOfStreamException();
+            if (input.ReadByte() != -1)
+                throw new InvalidDataException ("Trailing game database data.");
             var bytes = new byte[rawSize];
-            if (compressed)
-            {
-                var block = new byte[-length];
-                input.ReadExactly (block);
-                if (LZ4Codec.Decode (block, bytes) != rawSize)
-                    throw new InvalidDataException ("Invalid LZ4 block.");
-            }
-            else
-                input.ReadExactly (bytes);
+            if (LZ4Codec.Decode (block, bytes) != rawSize)
+                throw new InvalidDataException ("Invalid LZ4 block.");
             var options = MessagePackSerializerOptions.Default with { RejectTrailingData = true, MaxDepth = 16 };
             var data = MessagePackSerializer.Deserialize<CoreScheme> (bytes, options);
-            if (data == null || data.Revision != (compressed ? Revision : 1) || data.Version != version
-                || (!compressed && data.Graph != null))
+            if (data == null || data.Revision != Revision || data.Version != version)
                 throw new InvalidDataException ("Invalid game database revision or version.");
 
             var db = new SchemeDataBase {
@@ -129,8 +115,9 @@ namespace GameRes
                     data.IgnoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
                 foreach (var pair in data.Games)
                 {
-                    if (pair.Key == null || !db.GameMap.TryAdd (pair.Key, pair.Value))
+                    if (pair.Key == null || db.GameMap.ContainsKey (pair.Key))
                         throw new InvalidDataException ("Invalid or duplicate game name.");
+                    db.GameMap.Add (pair.Key, pair.Value);
                 }
             }
             return db;
