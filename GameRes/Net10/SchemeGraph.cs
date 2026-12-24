@@ -51,6 +51,14 @@ namespace GameRes
         // shadowed fields; the field type prevents reinterpreting a changed slot.
         internal static string FieldKey (FieldInfo f) => $"{f.DeclaringType.FullName}:{f.Name}:{f.FieldType}";
 
+        // The shipped layouts predate multi-assembly support. Keep their keys
+        // byte-for-byte; distinguish new models by simple assembly name only.
+        internal static string ModelName (Type type)
+        {
+            var assembly = type.Assembly.GetName().Name;
+            return assembly == "ArcFormats" ? type.FullName : $"{type.FullName}, {assembly}";
+        }
+
         public readonly Dictionary<string, Model> ByName = new(StringComparer.Ordinal);
         public readonly Dictionary<Type, Model> ByType = new();
         readonly Dictionary<string, Type> roots = new(StringComparer.Ordinal);
@@ -58,12 +66,12 @@ namespace GameRes
 
         private SchemeContracts ()
         {
-            var formats = FormatCatalog.Instance.Formats;
-            var assembly = formats.Select (f => f.GetType().Assembly)
-                .FirstOrDefault (a => a.GetName().Name == "ArcFormats")
-                ?? throw new NotSupportedException ("ArcFormats is not loaded.");
-            foreach (var format in formats.Where (f => f.GetType().Assembly == assembly))
+            // Use the same plugin boundary as the catalog, not all loaded assemblies.
+            var assemblies = new HashSet<Assembly>();
+            foreach (var format in FormatCatalog.Instance.Formats)
             {
+                var assembly = format.GetType().Assembly;
+                assemblies.Add (assembly);
                 // DPK's getter needs an already populated array. DAT/AI5WIN
                 // is a historical alias with no Scheme override of its own.
                 var type = format.Tag switch {
@@ -77,13 +85,15 @@ namespace GameRes
                 if (type != null)
                     roots.Add (format.Tag, type);
             }
-            // Hibiki is stored separately and is not exposed by a format getter.
-            roots.Add (SchemeCodec.HibikiTag, assembly.GetType ("GameRes.Formats.YaneSDK.HibikiScheme", true));
 
-            foreach (var (type, fields) in Discover (assembly))
+            foreach (var (type, fields) in Discover (assemblies))
             {
+                var name = ModelName (type);
+                // Hibiki is stored separately and has no format getter.
+                if (name == "GameRes.Formats.YaneSDK.HibikiScheme")
+                    roots.Add (SchemeCodec.HibikiTag, type);
                 var model = new Model (type, fields, Initializer (type));
-                ByName.Add (type.FullName, model);
+                ByName.Add (name, model);
                 ByType.Add (type, model);
             }
         }
@@ -94,15 +104,17 @@ namespace GameRes
                 return false;
             if (expected != typeof(ResourceScheme))
                 return type == expected;
-            return type.IsSubclassOf (typeof(ResourceScheme)) && type != roots[SchemeCodec.HibikiTag];
+            return type.IsSubclassOf (typeof(ResourceScheme))
+                && (!roots.TryGetValue (SchemeCodec.HibikiTag, out var hibiki) || type != hibiki);
         }
 
         // Follow local declarations only. A database must never select a CLR
         // type by name, or gain access to arbitrary serializable plugin types.
-        static IEnumerable<(Type Type, FieldInfo[] Fields)> Discover (Assembly assembly)
+        static IEnumerable<(Type Type, FieldInfo[] Fields)> Discover (HashSet<Assembly> assemblies)
         {
-            var candidates = assembly.GetTypes().Where (t => !t.IsAbstract && !t.ContainsGenericParameters
-                && (t.IsEnum || t.IsDefined (typeof(SerializableAttribute), false))).ToHashSet();
+            var candidates = assemblies.SelectMany (a => a.GetTypes())
+                .Where (t => !t.IsAbstract && !t.ContainsGenericParameters
+                    && (t.IsEnum || t.IsDefined (typeof(SerializableAttribute), false))).ToHashSet();
             // Discover roots from declarations, not a snapshot of live values.
             var pending = new Stack<Type> (candidates.Where (t => t.IsSubclassOf (typeof(ResourceScheme))));
             var seen = new HashSet<Type>();
@@ -118,7 +130,7 @@ namespace GameRes
                 }
                 foreach (var arg in type.GetGenericArguments())
                     pending.Push (arg);
-                if (type.Assembly != assembly)
+                if (!assemblies.Contains (type.Assembly))
                     continue;
 
                 if (!type.IsSealed)
@@ -150,8 +162,8 @@ namespace GameRes
         {
             // Only these two existing models have a cache to reinitialize.
             for (var t = type; t != typeof(object); t = t.BaseType)
-                if (t.FullName is "GameRes.Formats.KiriKiri.CxEncryption"
-                                or "GameRes.Formats.KiriKiri.PureMoreCrypt")
+                if (ModelName (t) is "GameRes.Formats.KiriKiri.CxEncryption"
+                                  or "GameRes.Formats.KiriKiri.PureMoreCrypt")
                     return t.GetMethods (Declared).Single (m => m.IsDefined (typeof(OnDeserializedAttribute), false));
             return null;
         }
@@ -303,7 +315,8 @@ namespace GameRes
                 kind = layouts.Count;
                 kinds.Add (model.Type, kind);
                 layouts.Add (new SchemeLayout {
-                    Name = model.Type.FullName, Fields = model.Fields.Select (SchemeContracts.FieldKey).ToArray()
+                    Name = SchemeContracts.ModelName (model.Type),
+                    Fields = model.Fields.Select (SchemeContracts.FieldKey).ToArray()
                 });
             }
             return new SchemeNode { Kind = kind, Slots = model.Fields.Select (f => Slot (f.GetValue (value))).ToArray() };
